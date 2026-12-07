@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 from contextlib import contextmanager
 import re
@@ -22,6 +23,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from payments import PaymentService
+from parent_cabinet import SubscriptionSync, apply_subscription_sync, build_cabinet, payment_updates
 
 try:
     import psycopg2
@@ -1162,6 +1164,8 @@ def _enforce_rate_limit(bucket: str, *, limit: int, window_ms: int, detail: str)
 def _is_sensitive_no_store_path(path: str) -> bool:
     return (
         path.startswith("/api/auth/")
+        or path.startswith("/api/parent/")
+        or path.startswith("/api/integrations/")
         or path.startswith("/api/public/payment/")
         or path.startswith("/api/payments/provider/")
         or path.startswith("/activate/")
@@ -3390,11 +3394,11 @@ def _create_provider_payment_for_payment(
             detail="Некорректный URL возврата после оплаты",
         )
     provider_name = _selfwork_provider_name().strip().lower()
+    payment_context = _resolve_provider_payment_context(store, payment_id)
+    if payment_context is None:
+        raise HTTPException(status_code=404, detail="Payment not found")
+    payment = payment_context["payment"]
     if provider_name == "selfwork":
-        payment_context = _resolve_provider_payment_context(store, payment_id)
-        if payment_context is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Payment not found")
-
         public_token = _ensure_provider_public_token(payment_context)
         payment_url = (
             f"{backend_base_url.rstrip('/')}/api/payments/provider/selfwork/form/"
@@ -3430,10 +3434,17 @@ def _create_provider_payment_for_payment(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Payment provider is not configured. Set PAYMENT_PROVIDER_URL.",
         )
+    if urlparse(provider_url).scheme != "https":
+        raise HTTPException(status_code=503, detail="Payment adapter must use HTTPS")
 
     token = os.getenv("PAYMENT_PROVIDER_TOKEN", "").strip()
     request_payload = {
         "payment_id": payment_id,
+        "idempotency_key": payment_id,
+        "amount": f"{float(payment.get('amount') or 0):.2f}",
+        "currency": "RUB",
+        "description": str(payment.get("subscriptionName") or "Абонемент Манера"),
+        "webhook_url": f"{backend_base_url.rstrip('/')}/api/payments/provider/webhook",
         "success_url": success_url,
         "fail_url": fail_url,
     }
@@ -3451,7 +3462,7 @@ def _create_provider_payment_for_payment(
         with urlopen(request, timeout=10) as response:
             body = response.read().decode("utf-8") if response else ""
             parsed = json.loads(body) if body else {}
-    except (HTTPError, URLError):
+    except (HTTPError, URLError, json.JSONDecodeError):
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Payment provider is unavailable.",
@@ -3464,6 +3475,8 @@ def _create_provider_payment_for_payment(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Payment provider response missing payment_url.",
         )
+    if urlparse(str(payment_url)).scheme != "https":
+        raise HTTPException(status_code=502, detail="Payment provider must return an HTTPS payment URL")
     try:
         payment_service.register_provider_payment(
             store=store,
@@ -3475,7 +3488,10 @@ def _create_provider_payment_for_payment(
             or "internet_acquiring",
         )
     except LookupError:
-        pass
+        payment["paymentMethod"] = "online"
+        payment["providerPaymentId"] = provider_payment_id
+        payment["paymentUrl"] = payment_url
+        payment["updatedAt"] = _utc_now_iso()
     return {
         "ok": True,
         "payment_url": payment_url,
@@ -6748,7 +6764,10 @@ def auth_login_pin(payload: PinLoginPayload, request: FastAPIRequest, response: 
 
 
 @app.post("/api/auth/start-pin-activation")
-def auth_start_pin_activation(payload: StartPinActivationPayload) -> dict[str, Any]:
+def auth_start_pin_activation(
+    payload: StartPinActivationPayload,
+    current_user: dict[str, Any] = Depends(_require_permission("clients.edit")),
+) -> dict[str, Any]:
     store = _read_store()
     normalized_phone = _normalize_phone(payload.phone)
     target_user = _find_user_by_phone(store, normalized_phone)
@@ -6783,7 +6802,7 @@ def auth_start_pin_activation(payload: StartPinActivationPayload) -> dict[str, A
         payment_id=None,
         purpose="initial_activation",
         source_flow="admin_manual_activation",
-        created_by_admin_id=None,
+        created_by_admin_id=str(current_user["id"]),
     )
     _write_store(store)
     return {
@@ -8711,7 +8730,17 @@ def payment_provider_create(
     current_user: dict[str, Any] = Depends(_require_auth),
 ) -> dict[str, Any]:
     store = _read_store()
-    _authorize_payment_access(store, payment_id=payload.payment_id, current_user=current_user)
+    context = _authorize_payment_access(store, payment_id=payload.payment_id, current_user=current_user)
+    payment = context["payment"]
+    if str(payment.get("status")) not in {"unpaid", "pending", "overdue", "failed"}:
+        raise HTTPException(status_code=409, detail="Этот счёт сейчас недоступен для оплаты")
+    amount = float(payment.get("amount") or 0)
+    if not math.isfinite(amount) or amount <= 0:
+        raise HTTPException(status_code=409, detail="У счёта не указана сумма к оплате")
+    _enforce_rate_limit(
+        f"payment-create:{current_user['id']}", limit=_payment_start_rate_limit_max_requests(),
+        window_ms=_rate_limit_window_ms(), detail="Слишком много попыток оплаты. Попробуйте позже",
+    )
     result = _create_provider_payment_for_payment(
         store,
         payment_id=payload.payment_id,
@@ -8747,12 +8776,19 @@ def payment_provider_status_sync(
     payload: ProviderStatusSyncPayload,
     current_user: dict[str, Any] = Depends(_require_auth),
 ) -> dict[str, Any]:
-    provider_name = _selfwork_provider_name().strip().lower()
-    if provider_name != "selfwork":
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Status sync is configured only for Selfwork")
     store = _read_store()
-    _authorize_payment_access(store, payment_id=payload.payment_id, current_user=current_user)
+    context = _authorize_payment_access(store, payment_id=payload.payment_id, current_user=current_user)
+    ledger_status = str(context["payment"].get("status") or "pending")
+    # A browser redirect is not proof of payment. For any provider, the
+    # authenticated server ledger is the source of the final result.
+    if ledger_status in {"paid", "failed", "cancelled", "refunded"}:
+        return {"ok": True, "payment_id": payload.payment_id, "synced": True,
+                "payment_status": ledger_status, "provider_status": ledger_status}
+    if _selfwork_provider_name().strip().lower() != "selfwork":
+        return {"ok": True, "payment_id": payload.payment_id, "synced": False,
+                "payment_status": ledger_status, "provider_status": "pending"}
     result = _sync_selfwork_payment_status_internal(store, payload.payment_id)
+    result["payment_status"] = str(context["payment"].get("status") or "pending")
     return result
 
 
@@ -8761,6 +8797,45 @@ def payment_journal(current_user: dict[str, Any] = Depends(_require_permission("
     del current_user
     store = _read_store()
     return list(store["paymentJournal"])
+
+
+def _require_amocrm_connector(request: FastAPIRequest) -> None:
+    expected = os.getenv("AMOCRM_CONNECTOR_TOKEN", "").strip()
+    if len(expected) < 32:
+        raise HTTPException(status_code=503, detail="amoCRM connector is not configured")
+    supplied = request.headers.get("Authorization", "")
+    if not secrets.compare_digest(supplied, f"Bearer {expected}"):
+        raise HTTPException(status_code=401, detail="Invalid connector credentials")
+
+
+@app.get("/api/parent/cabinet")
+def parent_cabinet(current_user: dict[str, Any] = Depends(_require_parent)) -> dict[str, Any]:
+    store = _read_store()
+    source = os.getenv("PARENT_CABINET_SOURCE", "local").strip().lower()
+    if source not in {"local", "amocrm"}:
+        raise HTTPException(status_code=503, detail="Источник данных кабинета не настроен")
+    configured = (
+        bool(_selfwork_api_key() and _selfwork_merchant_id())
+        if _selfwork_provider_name().strip().lower() == "selfwork"
+        else bool(os.getenv("PAYMENT_PROVIDER_URL", "").strip())
+    )
+    return build_cabinet(
+        store, current_user, payment_service.parent_payments(store=store, parent_user=current_user),
+        source=source, checkout_available=configured,
+    )
+
+
+@app.post("/api/integrations/amocrm/subscription", dependencies=[Depends(_require_amocrm_connector)])
+def amocrm_subscription_sync(payload: SubscriptionSync) -> dict[str, Any]:
+    with _store_transaction() as store:
+        return apply_subscription_sync(store, payload, _next_invoice_number)
+
+
+@app.get("/api/integrations/amocrm/payment-updates", dependencies=[Depends(_require_amocrm_connector)])
+def amocrm_payment_updates(
+    after: str = Query(default="", max_length=250), limit: int = Query(default=100, ge=1, le=500),
+) -> dict[str, Any]:
+    return payment_updates(_read_store(), after=after, limit=limit)
 
 
 @app.get("/api/parent/access")
