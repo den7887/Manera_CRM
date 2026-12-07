@@ -8748,6 +8748,11 @@ def payment_provider_create(
         fail_url=payload.fail_url,
         backend_base_url=_payment_public_base_url(request),
     )
+    # A successfully opened retry is a new pending attempt. Returning the
+    # previous failure here would report it as the result of the new checkout.
+    if payment.get("status") == "failed":
+        payment["status"] = "pending"
+        payment["statusUpdatedAt"] = _utc_now_iso()
     _write_store(store)
     return result
 

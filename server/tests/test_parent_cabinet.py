@@ -287,3 +287,16 @@ def test_bank_adapter_malformed_or_unsafe_response_is_rejected(store_file, monke
         "success_url": "http://localhost:3000/?payment=success", "fail_url": "http://localhost:3000/?payment=fail"}, headers=headers)
     assert result.status_code == 502
     assert json.loads(store_file.read_text(encoding="utf-8"))["paymentRecords"][0]["status"] == "unpaid"
+
+
+def test_retry_does_not_report_previous_failure_as_the_new_payment_result(store_file, monkeypatch):
+    monkeypatch.setenv("PAYMENT_PROVIDER", "bank_adapter")
+    monkeypatch.setenv("PAYMENT_PROVIDER_URL", "https://adapter.example/create")
+    monkeypatch.setattr(main, "urlopen", lambda *a, **k: io.BytesIO(b'{"payment_url":"https://bank.example/retry","id":"attempt"}'))
+    change_store(store_file, lambda s: s["paymentRecords"][0].update(status="failed"))
+    http, headers = authenticated()
+    response = http.post("/api/payments/provider/create", json={"payment_id": "invoice1",
+        "success_url": "http://localhost:3000/?payment=success", "fail_url": "http://localhost:3000/?payment=fail"}, headers=headers)
+    assert response.status_code == 200
+    status = http.post("/api/payments/provider/status-sync", json={"payment_id": "invoice1"}, headers=headers).json()
+    assert status["payment_status"] == "pending" and status["synced"] is False
