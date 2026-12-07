@@ -480,6 +480,16 @@ function normalizeRole(role: string): UserRole {
   return 'parent';
 }
 
+async function requestWithTimeout<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 15000);
+  try {
+    return await request<T>(path, { ...options, signal: controller.signal });
+  } finally {
+    window.clearTimeout(timeout);
+  }
+}
+
 function mapUser(user: any): BackendUser {
   return {
     id: String(user.id),
@@ -767,7 +777,7 @@ export async function logout(): Promise<void> {
 }
 
 export async function loadCurrentUser(): Promise<BackendUser> {
-  const user = await request<any>('/api/auth/me');
+  const user = await requestWithTimeout<any>('/api/auth/me');
   return mapUser(user);
 }
 
@@ -1227,7 +1237,7 @@ export async function createProviderPayment(payload: {
   success_url: string;
   fail_url: string;
 }): Promise<{ ok: boolean; payment_url: string; provider_payment_id?: string }> {
-  return request('/api/payments/provider/create', {
+  return requestWithTimeout('/api/payments/provider/create', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
@@ -1240,11 +1250,12 @@ export async function syncProviderPaymentStatus(payload: {
   payment_id: string;
   provider_payment_id?: string;
   provider_status: string;
+  payment_status?: string;
   synced: boolean;
   result?: any;
   raw?: any;
 }> {
-  return request('/api/payments/provider/status-sync', {
+  return requestWithTimeout('/api/payments/provider/status-sync', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
@@ -1361,6 +1372,42 @@ export async function changeAdminPaymentDueDate(
 
 export async function loadParentAccess(): Promise<ParentAccessInfo> {
   return request('/api/parent/access');
+}
+
+export interface CabinetSubscription {
+  id: string;
+  title: string;
+  status: 'active' | 'expired' | 'exhausted' | 'suspended' | 'pending' | 'cancelled';
+  startsAt: string | null;
+  expiresAt: string | null;
+  unlimited: boolean;
+  totalLessons: number | null;
+  remainingLessons: number | null;
+}
+
+export interface CabinetInvoice {
+  id: string;
+  childId: string | null;
+  title: string;
+  amount: number;
+  currency: 'RUB';
+  status: string;
+  dueAt: string | null;
+  number: string | null;
+  canPay: boolean;
+}
+
+export interface ParentCabinetData {
+  version: 1;
+  updatedAt: string;
+  source: 'local' | 'amocrm';
+  children: { id: string; name: string; subscription: CabinetSubscription | null }[];
+  invoices: CabinetInvoice[];
+  checkoutAvailable: boolean;
+}
+
+export async function loadParentCabinet(): Promise<ParentCabinetData> {
+  return requestWithTimeout<ParentCabinetData>('/api/parent/cabinet');
 }
 
 export async function loadParentPayments(): Promise<any[]> {

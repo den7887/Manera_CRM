@@ -1,12 +1,10 @@
-import { useMemo, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useMemo, useEffect, useRef, useState } from 'react';
 import { Landing } from './components/Landing';
 import { MobileOnlyGate } from './components/MobileOnlyGate';
 import { PinLogin } from './components/auth/PinLogin';
 import { ActivationPinPage } from './components/auth/ActivationPinPage';
 import { ParentDashboard } from './components/parent/ParentDashboard';
-import { OwnerDashboard } from './components/owner/OwnerDashboard';
-import { AdminDashboard } from './components/admin/AdminDashboard';
-import { TeacherDashboard } from './components/teacher/TeacherDashboard';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { PublicPaymentSessionPage } from './components/payments/PublicPaymentSessionPage';
 import { PublicPaymentSuccessPage } from './components/payments/PublicPaymentSuccessPage';
 import { Toaster } from './components/ui/sonner';
@@ -17,7 +15,6 @@ import './styles/landing-v2.css';
 import { UserRole, Task, Notification, News, Document, Payment, Child, User, Event, Group, Employee, FinanceStats, MonthlyData, Expense } from './types';
 import { createNewsNotification, createEventNotification, createEventUpdateNotification } from './utils/notifications';
 import {
-  confirmManualPayment,
   createProviderPayment,
   clearAuth,
   createDocument as createDocumentApi,
@@ -27,10 +24,8 @@ import {
   deleteNews as deleteNewsApi,
   getStoredRole,
   loadCurrentUser,
-  loadParentAccess,
-  loadParentChildren,
-  loadParentEvents,
-  loadParentPayments,
+  loadParentCabinet,
+  ParentCabinetData,
   loadDocuments,
   loadMyNotifications,
   loadNews,
@@ -42,19 +37,17 @@ import {
   loadOwnerNotifications,
   loadTasks,
   logout as logoutApi,
-  ParentAccessInfo,
   BackendUser,
-  markAllNotificationsRead,
-  markNotificationRead,
-  sendProviderPaymentWebhook,
-  syncProviderPaymentStatus,
-  startPinActivationByPhone,
   updateDocument as updateDocumentApi,
   updateNews as updateNewsApi,
   loginWithPin,
 } from './lib/backendApi';
 
 type AppState = 'landing' | 'login' | 'dashboard' | 'activation' | 'payment-session' | 'payment-success';
+
+const OwnerDashboard = lazy(() => import('./components/owner/OwnerDashboard').then((module) => ({ default: module.OwnerDashboard })));
+const AdminDashboard = lazy(() => import('./components/admin/AdminDashboard').then((module) => ({ default: module.AdminDashboard })));
+const TeacherDashboard = lazy(() => import('./components/teacher/TeacherDashboard').then((module) => ({ default: module.TeacherDashboard })));
 
 function readAppStateFromUrl(): { appState: AppState; token: string | null } {
   if (typeof window === 'undefined') {
@@ -191,18 +184,18 @@ export default function App() {
     trialConversion: 0,
   };
 
-  const [appState, setAppState] = useState<AppState>(initialRoute.appState);
+  const savedRole = getStoredRole();
+  const initialState = initialRoute.appState === 'landing' && savedRole ? 'dashboard' : initialRoute.appState;
+  const [appState, setAppState] = useState<AppState>(initialState);
   const [routeToken, setRouteToken] = useState<string | null>(initialRoute.token);
-  const [currentUserRole, setCurrentUserRole] = useState<UserRole>('parent');
+  const [currentUserRole, setCurrentUserRole] = useState<UserRole>(savedRole || 'parent');
   const [tasks, setTasks] = useState<Task[]>([]);
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [newsEvents, setNewsEvents] = useState<News[]>([]);
   const [documents, setDocuments] = useState<Document[]>([]);
   const [backendUser, setBackendUser] = useState<BackendUser | null>(null);
-  const [parentAccess, setParentAccess] = useState<ParentAccessInfo | null>(null);
-  const [parentChildren, setParentChildren] = useState<Child[]>([]);
-  const [parentEvents, setParentEvents] = useState<Event[]>([]);
-  const [parentPayments, setParentPayments] = useState<Payment[]>([]);
+  const [parentCabinet, setParentCabinet] = useState<ParentCabinetData | null>(null);
+  const [parentError, setParentError] = useState<string | null>(null);
   const [isParentStateLoading, setIsParentStateLoading] = useState(false);
   const [ownerGroups, setOwnerGroups] = useState<Group[]>([]);
   const [ownerEmployees, setOwnerEmployees] = useState<Employee[]>([]);
@@ -211,7 +204,7 @@ export default function App() {
   const [ownerExpenses, setOwnerExpenses] = useState<Expense[]>([]);
   const [ownerAutomationCount, setOwnerAutomationCount] = useState(0);
   const parentSyncInFlightRef = useRef(false);
-  const isBackendParentSession = currentUserRole === 'parent' && (backendUser !== null || parentAccess !== null);
+  const parentSyncEpochRef = useRef(0);
   const isBackendOwnerSession = currentUserRole === 'owner' && backendUser !== null;
 
   const currentUser: User = backendUser ?? {
@@ -220,15 +213,6 @@ export default function App() {
     phone: '',
     role: currentUserRole,
   };
-  const userChildren = currentUserRole === 'parent'
-    ? (isBackendParentSession ? parentChildren : [])
-    : [];
-  const userEvents = currentUserRole === 'parent'
-    ? (isBackendParentSession ? parentEvents : [])
-    : [];
-  const userPayments = currentUserRole === 'parent'
-    ? (isBackendParentSession ? parentPayments : [])
-    : [];
   const ownerScheduleEvents = useMemo(
     () => buildOwnerEvents(ownerGroups, ownerEmployees),
     [ownerGroups, ownerEmployees],
@@ -244,52 +228,26 @@ export default function App() {
   const openLogin = () => navigateToState('login', '/login');
   const openDashboard = () => navigateToState('dashboard', '/');
 
-  const syncParentState = async (options?: { silent?: boolean }) => {
-    if (parentSyncInFlightRef.current) {
-      return;
-    }
+  const syncParentState = async () => {
+    if (parentSyncInFlightRef.current) return;
     parentSyncInFlightRef.current = true;
-    const silent = options?.silent ?? false;
-    // Background refreshes (30s poll, tab refocus, post-payment return) must not
-    // swap the whole dashboard for a "Проверяем доступ к кабинету..." loader --
-    // only the very first load after login should ever show it.
-    if (!silent) {
-      setIsParentStateLoading(true);
-    }
+    const epoch = parentSyncEpochRef.current;
+    setIsParentStateLoading(true);
     try {
-      const [
-        serverUser,
-        accessInfo,
-        payments,
-        children,
-        events,
-        parentNews,
-        parentNotifications,
-        parentDocuments,
-      ] = await Promise.allSettled([
-        loadCurrentUser(),
-        loadParentAccess(),
-        loadParentPayments(),
-        loadParentChildren(),
-        loadParentEvents(),
-        loadNews(),
-        loadMyNotifications(),
-        loadDocuments(),
-      ]);
-
-      setBackendUser(serverUser.status === 'fulfilled' ? serverUser.value : null);
-      setParentAccess(accessInfo.status === 'fulfilled' ? accessInfo.value : null);
-      const resolvedPayments = payments.status === 'fulfilled' ? payments.value : [];
-      setParentPayments(resolvedPayments);
-      setParentChildren(children.status === 'fulfilled' ? children.value : []);
-      setParentEvents(events.status === 'fulfilled' ? events.value : []);
-      const resolvedNews = parentNews.status === 'fulfilled' ? parentNews.value : [];
-      setNewsEvents(resolvedNews);
-      setNotifications(parentNotifications.status === 'fulfilled' ? parentNotifications.value : []);
-      setDocuments(parentDocuments.status === 'fulfilled' ? parentDocuments.value : []);
+      const [user, cabinet] = await Promise.all([loadCurrentUser(), loadParentCabinet()]);
+      if (epoch !== parentSyncEpochRef.current) return;
+      setBackendUser(user);
+      setParentCabinet(cabinet);
+      setParentError(null);
+    } catch (error) {
+      if (epoch !== parentSyncEpochRef.current) return;
+      setParentError(error instanceof Error && error.message.includes('Сессия истекла')
+        ? error.message : 'Не удалось обновить абонемент и оплату. Попробуйте ещё раз.');
     } finally {
-      setIsParentStateLoading(false);
-      parentSyncInFlightRef.current = false;
+      if (epoch === parentSyncEpochRef.current) {
+        setIsParentStateLoading(false);
+        parentSyncInFlightRef.current = false;
+      }
     }
   };
 
@@ -314,10 +272,10 @@ export default function App() {
     } catch {
       setBackendUser(null);
     }
-    setParentAccess(null);
-    setParentPayments([]);
-    setParentChildren([]);
-    setParentEvents([]);
+    parentSyncEpochRef.current += 1;
+    parentSyncInFlightRef.current = false;
+    setParentCabinet(null);
+    setParentError(null);
     setIsParentStateLoading(false);
 
     if (effectiveRole === 'owner' || effectiveRole === 'admin' || effectiveRole === 'teacher') {
@@ -403,7 +361,13 @@ export default function App() {
         }
         await syncServerState(serverRole);
         openDashboard();
-      } catch {
+      } catch (error) {
+        if (allowedRole === 'parent' && !(error instanceof Error && error.message.includes('Сессия истекла'))) {
+          setParentError('Не удалось загрузить кабинет. Проверьте соединение и повторите попытку.');
+          setIsParentStateLoading(false);
+          openDashboard();
+          return;
+        }
         clearAuth();
         setCurrentUserRole('parent');
         if (!isLoginRoute) {
@@ -416,53 +380,12 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const paymentResult = params.get('payment');
-    const paymentId = window.localStorage.getItem('manera_pending_provider_payment_id');
-    if (!paymentResult || !paymentId) {
-      return;
-    }
-
-    let active = true;
-    const finish = () => {
-      window.localStorage.removeItem('manera_pending_provider_payment_id');
-      const nextUrl = new URL(window.location.href);
-      nextUrl.searchParams.delete('payment');
-      window.history.replaceState({}, '', nextUrl.toString());
-    };
-
-    const sync = async () => {
-      try {
-        const result = await syncProviderPaymentStatus({ payment_id: paymentId });
-        if (!active) {
-          return;
-        }
-        if (result.synced && currentUserRole === 'parent' && appState === 'dashboard') {
-          await syncParentState({ silent: true });
-        }
-      } catch {
-        // Если status-sync еще не настроен полностью, не блокируем возврат в приложение.
-      } finally {
-        if (active) {
-          finish();
-        }
-      }
-    };
-
-    void sync();
-
-    return () => {
-      active = false;
-    };
-  }, [appState, currentUserRole]);
-
-  useEffect(() => {
     if (appState !== 'dashboard' || currentUserRole !== 'parent') {
       return;
     }
 
     const refresh = () => {
-      void syncParentState({ silent: true });
+      void syncParentState();
     };
 
     const handleVisibility = () => {
@@ -510,20 +433,11 @@ export default function App() {
     try {
       await syncServerState(role);
     } catch {
-      // Если backend недоступен, дашборды продолжают работать на моках.
+      // The parent page renders an explicit retry state when its API is unavailable.
     }
 
     setCurrentUserRole(role);
     openDashboard();
-  };
-
-  const handleStartPinActivation = async (phone: string) => {
-    const response = await startPinActivationByPhone({ phone });
-    const activationUrl = String(response.activation_url || '').trim();
-    if (!activationUrl) {
-      throw new Error('Ссылка активации не получена. Обратитесь к администратору студии.');
-    }
-    window.location.href = activationUrl;
   };
 
   const handleActivationComplete = async () => {
@@ -538,16 +452,23 @@ export default function App() {
     openDashboard();
   };
 
-  const handleLogout = () => {
-    void logoutApi();
+  const handleLogout = async () => {
+    try {
+      await logoutApi();
+    } catch (error) {
+      if (!(error instanceof Error && error.message.includes('Сессия истекла'))) {
+        toast.error('Не удалось завершить сеанс. Проверьте соединение и попробуйте ещё раз.');
+        return;
+      }
+    }
     clearAuth();
     openLanding();
     setRouteToken(null);
     setBackendUser(null);
-    setParentAccess(null);
-    setParentPayments([]);
-    setParentChildren([]);
-    setParentEvents([]);
+    parentSyncEpochRef.current += 1;
+    parentSyncInFlightRef.current = false;
+    setParentCabinet(null);
+    setParentError(null);
     setIsParentStateLoading(false);
     setDocuments([]);
     setOwnerGroups([]);
@@ -706,22 +627,12 @@ export default function App() {
         fail_url: failUrl,
       });
 
-      const autoConfirm = String(import.meta.env.VITE_PAYMENT_AUTO_CONFIRM || '').toLowerCase() === 'true';
-      if (autoConfirm) {
-        await sendProviderPaymentWebhook({
-          payment_id: paymentId,
-          status: 'paid',
-          provider_payment_id: provider.provider_payment_id || `provider-${Date.now()}`,
-          raw_payload: {
-            source: 'parent-cabinet',
-            mode: 'auto-confirm',
-          },
-        });
-        await syncParentState({ silent: true });
-        return;
+      const destination = new URL(provider.payment_url, window.location.origin);
+      if (destination.protocol !== 'https:' && destination.origin !== window.location.origin) {
+        throw new Error('Не удалось получить безопасную ссылку для оплаты.');
       }
-
       window.localStorage.setItem('manera_pending_provider_payment_id', paymentId);
+      window.localStorage.setItem('manera_pending_provider_parent_id', currentUser.id);
       window.location.href = provider.payment_url;
     } catch (error) {
       toast.error(error instanceof Error ? error.message : 'Не удалось начать оплату. Попробуйте еще раз.');
@@ -729,75 +640,16 @@ export default function App() {
     }
   };
 
-  const handleParentManualPayment = async (paymentId: string) => {
-    try {
-      await confirmManualPayment(paymentId);
-      await syncParentState();
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : 'Не удалось подтвердить оплату. Попробуйте еще раз.');
-      throw error;
-    }
-  };
-
-  const handleParentNotificationRead = async (notificationId: string) => {
-    setNotifications((prev) =>
-      prev.map((item) => (item.id === notificationId ? { ...item, read: true, readAt: new Date() } : item)),
-    );
-    try {
-      const updated = await markNotificationRead(notificationId);
-      setNotifications((prev) => prev.map((item) => (item.id === notificationId ? updated : item)));
-    } catch {
-      // При ошибке синхронизируем состояние с backend
-      await syncParentState({ silent: true });
-    }
-  };
-
-  const handleParentMarkAllNotificationsRead = async () => {
-    setNotifications((prev) => prev.map((item) => ({ ...item, read: true, readAt: item.readAt || new Date() })));
-    try {
-      await markAllNotificationsRead();
-    } catch {
-      await syncParentState({ silent: true });
-    }
-  };
-
-  const appOrigin = typeof window === 'undefined' ? publicSiteConfig.siteUrl : window.location.origin;
   const activationTargetUrl = typeof window === 'undefined' ? publicSiteConfig.siteUrl : window.location.href;
-  // 'login' is shared by every role -- the phone+PIN screen doesn't know yet
-  // whether the person signing in is a parent or staff, so it can't be
-  // gated to mobile without also locking staff out of the desktop app.
-  // Only the parent-specific flows (activation links, the parent dashboard
-  // itself) are actually mobile-only.
-  const parentCabinetDesktopBlocked =
-    isDesktopWide &&
-    (
-      appState === 'activation' ||
-      (appState === 'dashboard' && currentUserRole === 'parent')
-    );
-
-  const parentCabinetGate = (() => {
-    if (!parentCabinetDesktopBlocked) {
-      return null;
-    }
-    if (appState === 'activation') {
-      return (
-        <MobileOnlyGate
-          targetUrl={activationTargetUrl}
-          title="Активация кабинета доступна только с телефона"
-          description="Откройте ссылку активации на мобильном устройстве и создайте PIN-код там."
-        />
-      );
-    }
-    return (
-      <MobileOnlyGate
-        targetUrl={`${appOrigin}/login`}
-        title="Личный кабинет доступен только в мобильной версии"
-        description="Откройте страницу входа на телефоне и войдите по номеру телефона и PIN-коду."
-      />
-    );
-  })();
+  const activationGate = appState === 'activation' && isDesktopWide ? (
+    <MobileOnlyGate targetUrl={activationTargetUrl}
+      title="Активация кабинета доступна только с телефона"
+      description="Откройте ссылку активации на мобильном устройстве и создайте PIN-код там." />
+  ) : null;
 
   return (
+    <ErrorBoundary>
+    <Suspense fallback={<div role="status" className="min-h-screen flex items-center justify-center">Загружаем кабинет…</div>}>
     <div className="min-h-screen">
       {appState === 'landing' && (
         <Landing 
@@ -808,17 +660,14 @@ export default function App() {
       )}
 
       {appState === 'login' && (
-        parentCabinetGate ?? (
           <PinLogin
             onBack={openLanding}
             onLogin={handlePinLogin}
-            onStartActivation={handleStartPinActivation}
           />
-        )
       )}
 
       {appState === 'activation' && routeToken && (
-        parentCabinetGate ?? (
+        activationGate ?? (
           <ActivationPinPage
             token={routeToken}
             onActivated={handleActivationComplete}
@@ -836,31 +685,15 @@ export default function App() {
       )}
 
       {appState === 'dashboard' && currentUserRole === 'parent' && (
-        parentCabinetGate ?? (
-          isParentStateLoading ? (
-            <div className="min-h-screen bg-gradient-to-br from-[#F8F4E3] via-[#F8F4E3] to-[#133C2A]/5 flex items-center justify-center p-6">
-              <div className="rounded-3xl bg-white/90 border border-[#133C2A]/10 shadow-lg px-8 py-6 text-center">
-                <div className="text-[#133C2A] text-lg">Проверяем доступ к кабинету...</div>
-              </div>
-            </div>
-          ) : (
-            <ParentDashboard
-              user={currentUser}
-              children={userChildren}
-              events={userEvents}
-              payments={userPayments}
-              newsEvents={newsEvents}
-              documents={documents}
-              onLogout={handleLogout}
-              notifications={notifications}
-              accessInfo={parentAccess}
-              onPayOnline={handleParentOnlinePayment}
-              onConfirmManualPayment={handleParentManualPayment}
-              onMarkNotificationRead={handleParentNotificationRead}
-              onMarkAllNotificationsRead={handleParentMarkAllNotificationsRead}
-            />
-          )
-        )
+        <ParentDashboard
+          user={currentUser}
+          data={parentCabinet}
+          loading={isParentStateLoading}
+          error={parentError}
+          onRefresh={() => syncParentState()}
+          onLogout={handleLogout}
+          onPayOnline={handleParentOnlinePayment}
+        />
       )}
 
       {appState === 'dashboard' && currentUserRole === 'owner' && (
@@ -910,5 +743,7 @@ export default function App() {
         duration={3000}
       />
     </div>
+    </Suspense>
+    </ErrorBoundary>
   );
 }

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { type FormEvent, useState } from 'react';
 import { ArrowLeft, LockKeyhole, Phone } from 'lucide-react';
 import { Button } from '../ui/button';
 import { Card, CardContent } from '../ui/card';
@@ -8,18 +8,16 @@ import { Label } from '../ui/label';
 interface PinLoginProps {
   onBack: () => void;
   onLogin: (phone: string, pin: string) => Promise<void>;
-  onStartActivation: (phone: string) => Promise<void>;
 }
 
-export function PinLogin({ onBack, onLogin, onStartActivation }: PinLoginProps) {
+export function PinLogin({ onBack, onLogin }: PinLoginProps) {
   const [phone, setPhone] = useState('');
   const [pin, setPin] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const canSubmit = phone.trim().length >= 5 && pin.length === 6 && !submitting;
-  const canStartActivation = phone.trim().length >= 5 && !submitting;
 
-  const handleSubmit = async (event: React.FormEvent) => {
+  const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     if (!canSubmit) {
       setErrorMessage('Введите телефон и 6-значный PIN-код.');
@@ -82,8 +80,8 @@ export function PinLogin({ onBack, onLogin, onStartActivation }: PinLoginProps) 
                   <LockKeyhole className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#133C2A]/40" />
                   <Input
                     id="pin"
-                    type="tel"
-                    autoComplete="off"
+                    type="password"
+                    autoComplete="current-password"
                     inputMode="numeric"
                     pattern="[0-9]{6}"
                     enterKeyHint="done"
@@ -97,33 +95,12 @@ export function PinLogin({ onBack, onLogin, onStartActivation }: PinLoginProps) 
                     }}
                     placeholder="••••••"
                     className="h-11 rounded-2xl border-[#133C2A]/15 pl-10 tracking-[0.35em]"
-                    style={{ WebkitTextSecurity: 'disc' }}
                   />
                 </div>
               </div>
 
               <Button type="submit" className="h-11 w-full rounded-2xl bg-[#133C2A]" disabled={!canSubmit}>
                 {submitting ? 'Входим...' : 'Войти'}
-              </Button>
-              <Button
-                type="button"
-                variant="outline"
-                className="h-11 w-full rounded-2xl border-[#133C2A]/20"
-                disabled={!canStartActivation}
-                onClick={async () => {
-                  setSubmitting(true);
-                  setErrorMessage(null);
-                  try {
-                    await onStartActivation(phone);
-                  } catch (error) {
-                    const message = error instanceof Error && error.message ? error.message : 'Не удалось запустить активацию PIN.';
-                    setErrorMessage(message);
-                  } finally {
-                    setSubmitting(false);
-                  }
-                }}
-              >
-                Создать PIN (первый вход)
               </Button>
               {errorMessage ? (
                 <div className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
@@ -133,7 +110,7 @@ export function PinLogin({ onBack, onLogin, onStartActivation }: PinLoginProps) 
             </form>
 
             <div className="rounded-2xl border border-[#133C2A]/10 bg-[#F8F4E3]/75 p-4 text-sm leading-relaxed text-[#133C2A]/70">
-              Забыли PIN? Обратитесь к администратору студии для восстановления доступа.
+              Для первого входа получите ссылку активации у администратора студии. Если забыли PIN, обратитесь в студию для восстановления доступа.
             </div>
           </CardContent>
         </Card>

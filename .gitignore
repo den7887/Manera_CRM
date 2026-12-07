@@ -2,6 +2,8 @@ node_modules/
 build/
 dist/
 .codex/
+.playwright-cli/
+output/
 .pytest_cache/
 .run-logs/
 __pycache__/

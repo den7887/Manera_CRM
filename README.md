@@ -1,6 +1,16 @@
 
 # Manera CRM
 
+## Кабинет родителя
+
+Одна страница: действующий абонемент, остаток занятий и оплата выставленного
+счёта. Работает на телефоне и компьютере. Подтверждение оплаты выполняется
+сервером; обновления из amoCRM подключаются через защищённый контракт.
+
+- [Подключение amoCRM и эквайринга](docs/parent-cabinet/integrations.md)
+- [Проверка возможностей DigitalKassa](docs/parent-cabinet/digitalkassa.md)
+- [Решения по интерфейсу](docs/parent-cabinet/brief.md)
+
 Рабочий MVP CRM для студии детского танца Manera.
 
 - Frontend: React + Vite + TypeScript.

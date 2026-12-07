@@ -1,435 +1,185 @@
-import { useEffect, useMemo, useState } from 'react';
-import { User, Child, Event, Payment, News, Notification, Document as StudioDocument } from '../../types';
-import { ParentAccessInfo, loadParentCommunicationChats } from '../../lib/backendApi';
-import { ParentHome } from './ParentHome';
-import { ParentChildren } from './ParentChildren';
-import { ParentSchedule } from './ParentSchedule';
-import { ParentPayments } from './ParentPayments';
-import { ParentEvents } from './ParentEvents';
-import { ParentProfile } from './ParentProfile';
-import { ParentNotifications } from './ParentNotifications';
-import { ParentCommunication } from './ParentCommunication';
-import { ParentDocuments } from './ParentDocuments';
-import { MobileNav } from '../layout/MobileNav';
-import { DesktopSidebar } from '../layout/DesktopSidebar';
-import { ErrorBoundary } from '../ErrorBoundary';
-import { accountStatusLabel, isPortalPendingActivation, portalStatusLabel } from '../../lib/portalStatus';
-import {
-  AlertCircle,
-  Bell,
-  Calendar,
-  ChevronRight,
-  CreditCard,
-  FileText,
-  Home,
-  LockKeyhole,
-  Megaphone,
-  MessageSquare,
-  UserCircle,
-  Users,
-} from 'lucide-react';
-import { Badge } from '../ui/badge';
-import { Button } from '../ui/button';
-import { Card, CardContent } from '../ui/card';
+import { useEffect, useRef, useState } from 'react';
+import { ArrowUpRight, Check, CreditCard, LogOut, RefreshCw } from 'lucide-react';
+import { User } from '../../types';
+import { CabinetSubscription, ParentCabinetData, syncProviderPaymentStatus } from '../../lib/backendApi';
+import './parent-cabinet.css';
 
 interface ParentDashboardProps {
   user: User;
-  children: Child[];
-  events: Event[];
-  payments: Payment[];
-  newsEvents: News[];
-  documents: StudioDocument[];
+  data: ParentCabinetData | null;
+  loading: boolean;
+  error: string | null;
+  onRefresh: () => Promise<void>;
   onLogout: () => void;
-  notifications?: Notification[];
-  accessInfo?: ParentAccessInfo | null;
   onPayOnline: (paymentId: string) => Promise<void>;
-  onConfirmManualPayment: (paymentId: string) => Promise<void>;
-  onMarkNotificationRead: (notificationId: string) => Promise<void> | void;
-  onMarkAllNotificationsRead: () => Promise<void> | void;
 }
 
-const pageMap = {
-  home: {
-    title: 'Главная',
-    description: 'Самое важное по ребенку, занятиям и оплате',
-    icon: Home,
-  },
-  children: {
-    title: 'Мои дети',
-    description: 'Профили детей и остаток занятий',
-    icon: Users,
-  },
-  schedule: {
-    title: 'Расписание',
-    description: 'Когда и где проходят занятия',
-    icon: Calendar,
-  },
-  payments: {
-    title: 'Оплата',
-    description: 'Что оплачено и что нужно оплатить',
-    icon: CreditCard,
-  },
-  events: {
-    title: 'События',
-    description: 'Конкурсы, выступления и объявления студии',
-    icon: Megaphone,
-  },
-  documents: {
-    title: 'Документы',
-    description: 'Договоры, памятки и файлы студии',
-    icon: FileText,
-  },
-  notifications: {
-    title: 'Уведомления',
-    description: 'Важные сообщения от студии',
-    icon: Bell,
-  },
-  communication: {
-    title: 'Чат со студией',
-    description: 'Переписка с сотрудниками студии',
-    icon: MessageSquare,
-  },
-  profile: {
-    title: 'Профиль',
-    description: 'Личные данные и настройки входа',
-    icon: UserCircle,
-  },
-} satisfies Record<string, { title: string; description: string; icon: any }>;
+const statusLabels: Record<CabinetSubscription['status'], string> = {
+  active: 'Активен', expired: 'Срок завершён', exhausted: 'Занятия закончились',
+  suspended: 'Приостановлен', pending: 'Ожидает активации', cancelled: 'Завершён',
+};
 
-type ParentPage = keyof typeof pageMap;
-
-function normalizeParentPage(page: string): ParentPage {
-  return Object.prototype.hasOwnProperty.call(pageMap, page) ? (page as ParentPage) : 'home';
+function formatDate(value: string | null) {
+  if (!value) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toLocaleDateString('ru-RU', {
+    day: 'numeric', month: 'long', year: 'numeric', timeZone: 'Europe/Moscow',
+  });
 }
 
-function readParentPageFromUrl(): ParentPage {
-  if (typeof window === 'undefined') {
-    return 'home';
-  }
-  const params = new URLSearchParams(window.location.search);
-  return normalizeParentPage(params.get('parentPage') || params.get('page') || 'home');
-}
+const money = (amount: number) => new Intl.NumberFormat('ru-RU', {
+  style: 'currency', currency: 'RUB', maximumFractionDigits: 2,
+}).format(amount);
 
-function writeParentPageToUrl(page: ParentPage) {
-  if (typeof window === 'undefined') {
-    return;
-  }
-  const params = new URLSearchParams(window.location.search);
-  params.set('parentPage', page);
-  params.delete('ownerPage');
-  const query = params.toString();
-  const nextUrl = `${window.location.pathname}${query ? `?${query}` : ''}${window.location.hash}`;
-  window.history.replaceState(null, '', nextUrl);
-}
+type PaymentNotice = 'checking' | 'pending' | 'paid' | 'failed' | 'error' | null;
 
-export function ParentDashboard({
-  user,
-  children,
-  events,
-  payments,
-  newsEvents,
-  documents,
-  onLogout,
-  notifications = [],
-  accessInfo,
-  onPayOnline,
-  onConfirmManualPayment,
-  onMarkNotificationRead,
-  onMarkAllNotificationsRead,
-}: ParentDashboardProps) {
-  const [currentPage, setCurrentPage] = useState<ParentPage>(() => readParentPageFromUrl());
-  const [hasUnreadChats, setHasUnreadChats] = useState(false);
-  const pageInfo = pageMap[currentPage] || pageMap.home;
-  const PageIcon = pageInfo.icon;
-
-  const isAccessRestricted = accessInfo ? !accessInfo.canUseDashboard : false;
+export function ParentDashboard({ user, data, loading, error, onRefresh, onLogout, onPayOnline }: ParentDashboardProps) {
+  const [selectedChildId, setSelectedChildId] = useState('');
+  const [payingId, setPayingId] = useState<string | null>(null);
+  const [payError, setPayError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<PaymentNotice>(null);
+  const [paymentCheck, setPaymentCheck] = useState(0);
+  const refreshRef = useRef(onRefresh);
+  refreshRef.current = onRefresh;
 
   useEffect(() => {
+    const paymentId = window.localStorage.getItem('manera_pending_provider_payment_id');
+    if (!paymentId) return;
+    const pendingParent = window.localStorage.getItem('manera_pending_provider_parent_id');
+    if (pendingParent && pendingParent !== user.id) return;
     let active = true;
-
-    loadParentCommunicationChats()
-      .then((chats) => {
-        if (active) {
-          setHasUnreadChats(chats.some((chat) => Number(chat.parentUnreadCount || 0) > 0));
+    let timer: ReturnType<typeof setTimeout>;
+    let attempts = 0;
+    const check = async () => {
+      setNotice('checking');
+      try {
+        const result = await syncProviderPaymentStatus({ payment_id: paymentId });
+        if (!active) return;
+        const state = result.payment_status || result.provider_status;
+        const settled = result.synced && ['paid', 'succeeded', 'failed', 'canceled', 'cancelled'].includes(state);
+        if (settled) {
+          setNotice(['paid', 'succeeded'].includes(state) ? 'paid' : 'failed');
+          window.localStorage.removeItem('manera_pending_provider_payment_id');
+          window.localStorage.removeItem('manera_pending_provider_parent_id');
+          const url = new URL(window.location.href);
+          url.searchParams.delete('payment');
+          window.history.replaceState(null, '', url.toString());
+          await refreshRef.current();
+        } else {
+          setNotice('pending');
+          if (++attempts < 4) timer = setTimeout(check, 5000);
         }
-      })
-      .catch(() => {
-        if (active) {
-          setHasUnreadChats(false);
-        }
-      });
-
-    return () => {
-      active = false;
+      } catch {
+        if (active) setNotice('error');
+      }
     };
-  }, [currentPage]);
+    void check();
+    return () => { active = false; clearTimeout(timer); };
+  }, [user.id, paymentCheck]);
 
-  const navigate = (page: string) => {
-    const normalizedPage = normalizeParentPage(page);
-    setCurrentPage(normalizedPage);
-    writeParentPageToUrl(normalizedPage);
-  };
+  const children = data?.children || [];
+  const child = children.find((item) => item.id === selectedChildId) || children[0];
+  const subscription = child?.subscription;
+  const invoices = (data?.invoices || []).filter((invoice) => !child || !invoice.childId || invoice.childId === child.id);
+  const totalDue = invoices.reduce((sum, invoice) => sum + invoice.amount, 0);
+  const expiry = formatDate(subscription?.expiresAt || null);
+  const start = formatDate(subscription?.startsAt || null);
 
-  const quickStats = useMemo(() => {
-    const upcomingClasses = events.filter((item) => new Date(item.date) >= new Date()).length;
-    const pendingPayments = payments.filter((item) =>
-      ['pending', 'waiting_confirmation', 'overdue', 'unpaid', 'failed'].includes(item.status),
-    );
-    const pendingAmount = pendingPayments.reduce((sum, item) => sum + item.amount, 0);
-    const pendingPaymentsCount = pendingPayments.length;
-    const unreadNotifications = notifications.filter((item) => !item.read).length;
-    const childrenNeedingRenewal = children.filter((item) => item.totalClasses > 0 && item.remainingClasses <= 2).length;
-    return {
-      upcomingClasses,
-      pendingAmount,
-      pendingPaymentsCount,
-      unreadNotifications,
-      childrenCount: children.length,
-      childrenNeedingRenewal,
-    };
-  }, [events, payments, notifications, children]);
-
-  const renderRestricted = () => (
-    <Card className="border-none soft-shadow max-w-3xl">
-      <CardContent className="p-6 md:p-8 space-y-5">
-        <div className="flex items-start gap-3">
-          <div className="w-11 h-11 rounded-xl bg-[#D4AF37]/15 flex items-center justify-center shrink-0">
-            <LockKeyhole className="w-5 h-5 text-[#D4AF37]" />
-          </div>
-          <div>
-            <h2 className="text-xl text-[#133C2A]">
-              {isPortalPendingActivation(accessInfo?.portalStatus)
-                ? 'Сначала завершите активацию кабинета'
-                : accessInfo?.portalStatus === 'blocked'
-                  ? 'Доступ в кабинет приостановлен'
-                : 'Доступ ограничен до оплаты'}
-            </h2>
-            <p className="text-[#133C2A]/70 text-sm mt-1">
-              {isPortalPendingActivation(accessInfo?.portalStatus)
-                ? 'После создания PIN-кода кабинет станет доступен для входа по телефону и PIN.'
-                : accessInfo?.portalStatus === 'blocked'
-                  ? 'Доступ был приостановлен администратором. Обратитесь в студию для возобновления.'
-                : 'После подтверждения оплаты кабинет откроется автоматически.'}
-            </p>
-          </div>
-        </div>
-
-        <div className="grid md:grid-cols-2 gap-3">
-          <div className="rounded-xl border border-[#133C2A]/10 bg-[#F8F4E3] p-4">
-            <p className="text-xs text-[#133C2A]/60">Статус аккаунта</p>
-            <p className="text-[#133C2A] mt-1">{accountStatusLabel(accessInfo?.accountStatus)}</p>
-          </div>
-          <div className="rounded-xl border border-[#133C2A]/10 bg-[#F8F4E3] p-4">
-            <p className="text-xs text-[#133C2A]/60">
-              {isPortalPendingActivation(accessInfo?.portalStatus) || accessInfo?.portalStatus === 'blocked'
-                ? 'Статус кабинета'
-                : 'Неоплаченных счетов'}
-            </p>
-            <p className="text-[#133C2A] mt-1">
-              {isPortalPendingActivation(accessInfo?.portalStatus) || accessInfo?.portalStatus === 'blocked'
-                ? portalStatusLabel(accessInfo?.portalStatus)
-                : accessInfo?.pendingPaymentsCount ?? 0}
-            </p>
-          </div>
-        </div>
-
-        <div className="flex gap-2 flex-wrap">
-          <Button
-            onClick={() => navigate(accessInfo?.portalStatus === 'blocked' ? 'profile' : 'payments')}
-            className="rounded-xl bg-gradient-to-r from-[#133C2A] to-[#D4AF37] hover:opacity-90"
-          >
-            {isPortalPendingActivation(accessInfo?.portalStatus)
-              ? 'Открыть оплаты'
-              : accessInfo?.portalStatus === 'blocked'
-                ? 'Открыть профиль'
-              : 'Перейти к оплате'}
-          </Button>
-          <Button
-            variant="outline"
-            onClick={() => navigate('profile')}
-            className="rounded-xl border-[#133C2A]/20 hover:bg-[#133C2A]/5"
-          >
-            Профиль
-          </Button>
-        </div>
-      </CardContent>
-    </Card>
-  );
-
-  const renderPage = () => {
-    if (isAccessRestricted && !['payments', 'profile', 'notifications'].includes(currentPage)) {
-      return renderRestricted();
-    }
-
-    switch (currentPage) {
-      case 'home':
-        return (
-          <ParentHome
-            user={user}
-            children={children}
-            events={events}
-            payments={payments}
-            newsEvents={newsEvents}
-            onNavigate={navigate}
-          />
-        );
-      case 'children':
-        return <ParentChildren children={children} onNavigate={navigate} />;
-      case 'schedule':
-        return <ParentSchedule events={events} children={children} />;
-      case 'payments':
-        return (
-          <ParentPayments
-            payments={payments}
-            children={children}
-            onPayOnline={onPayOnline}
-            onConfirmManualPayment={onConfirmManualPayment}
-            accessInfo={accessInfo}
-          />
-        );
-      case 'events':
-        return <ParentEvents events={newsEvents} userId={user.id} />;
-      case 'documents':
-        return <ParentDocuments documents={documents} currentUserId={user.id} />;
-      case 'notifications':
-        return (
-          <ParentNotifications
-            notifications={notifications}
-            onMarkRead={onMarkNotificationRead}
-            onMarkAllRead={onMarkAllNotificationsRead}
-            onOpenPayments={() => navigate('payments')}
-            onPayOnline={onPayOnline}
-          />
-        );
-      case 'communication':
-        return <ParentCommunication />;
-      case 'profile':
-        return <ParentProfile user={user} onLogout={onLogout} />;
-      default:
-        return (
-          <ParentHome
-            user={user}
-            children={children}
-            events={events}
-            payments={payments}
-            newsEvents={newsEvents}
-            onNavigate={navigate}
-          />
-        );
-    }
+  const pay = async (id: string) => {
+    if (payingId || error) return;
+    setPayingId(id);
+    setPayError(null);
+    try { await onPayOnline(id); }
+    catch { setPayError('Не удалось открыть оплату. Повторите попытку или свяжитесь со студией.'); }
+    finally { setPayingId(null); }
   };
 
   return (
-    <div className="min-h-screen bg-[radial-gradient(circle_at_top_right,#f7f1df_0%,#f8f4e3_45%,#f2ecdb_100%)]">
-      <DesktopSidebar
-        currentPage={currentPage}
-        onNavigate={navigate}
-        role="parent"
-        user={user}
-        onLogout={onLogout}
-      />
+    <div className="parent-cabinet">
+      <a className="pc-skip" href="#parent-subscription">К абонементу</a>
+      <header className="pc-header">
+        <a className="pc-brand" href="/" aria-label="Манера — главная страница">
+          <img src="/manera-favicon.png" width="36" height="36" alt="" />
+          <span>МАНЕРА</span>
+        </a>
+        <button className="pc-text-button" onClick={onLogout}><LogOut size={16} aria-hidden="true" />Выйти</button>
+      </header>
 
-      <main className={currentPage === 'communication' ? 'md:pl-24 md:pb-8' : 'md:pl-24 mobile-safe-bottom md:pb-8'}>
-        <div className={`sticky top-0 z-20 border-b border-[#133C2A]/10 bg-[#F8F4E3]/92 backdrop-blur-md ${currentPage === 'communication' ? 'hidden md:block' : ''}`}>
-          <div className="max-w-6xl mx-auto px-3 md:px-7 py-3 md:py-4">
-            <div className="hidden md:flex items-center gap-2 text-xs text-[#133C2A]/60 mb-2">
-              <Home className="w-3.5 h-3.5" />
-              <ChevronRight className="w-3.5 h-3.5" />
-              <span className="text-[#133C2A]">{pageInfo.title}</span>
-            </div>
-
-            <div className="flex items-center justify-between gap-3">
-              <div className="flex items-center gap-3 min-w-0">
-                <div className="w-10 h-10 md:w-11 md:h-11 rounded-xl bg-[#133C2A] flex items-center justify-center shrink-0">
-                  <PageIcon className="w-[18px] h-[18px] md:w-5 md:h-5 text-white" />
-                </div>
-                <div className="min-w-0">
-                  <h1 className="text-[#133C2A] text-xl md:text-2xl truncate">{pageInfo.title}</h1>
-                  <p className="hidden sm:block text-xs md:text-sm text-[#133C2A]/60 truncate">{pageInfo.description}</p>
-                </div>
-              </div>
-
-              <div className="hidden md:flex items-center gap-2 flex-wrap">
-                <Badge variant="outline" className="rounded-full border-[#133C2A]/20 text-[#133C2A]">
-                  Детей: {quickStats.childrenCount}
-                </Badge>
-                <Badge variant="outline" className="rounded-full border-[#133C2A]/20 text-[#133C2A]">
-                  Занятий: {quickStats.upcomingClasses}
-                </Badge>
-                {quickStats.pendingPaymentsCount > 0 && (
-                  <Badge className="rounded-full bg-[#D14343] text-white">
-                    Новых счета: {quickStats.pendingPaymentsCount}
-                  </Badge>
-                )}
-                {quickStats.childrenNeedingRenewal > 0 && (
-                  <Badge variant="outline" className="rounded-full border-[#D4AF37]/35 text-[#B8941F]">
-                    Продлить: {quickStats.childrenNeedingRenewal}
-                  </Badge>
-                )}
-              </div>
-            </div>
-
-            <div className="md:hidden mobile-scroll-x mt-3">
-              <Badge variant="outline" className="rounded-full border-[#133C2A]/20 text-[#133C2A]">
-                Детей: {quickStats.childrenCount}
-              </Badge>
-              <Badge variant="outline" className="rounded-full border-[#133C2A]/20 text-[#133C2A]">
-                Занятий: {quickStats.upcomingClasses}
-              </Badge>
-              {quickStats.pendingPaymentsCount > 0 && (
-                <Badge className="rounded-full bg-[#D14343] text-white">
-                  Новых счета: {quickStats.pendingPaymentsCount}
-                </Badge>
-              )}
-              {quickStats.childrenNeedingRenewal > 0 && (
-                <Badge variant="outline" className="rounded-full border-[#D4AF37]/35 text-[#B8941F]">
-                  Продлить: {quickStats.childrenNeedingRenewal}
-                </Badge>
-              )}
-            </div>
-
-            {currentPage === 'home' && quickStats.childrenNeedingRenewal > 0 && (
-              <div className="mt-3 p-3 rounded-xl bg-[#D14343]/8 border border-[#D14343]/20 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-                <div className="flex items-center gap-2 min-w-0">
-                  <AlertCircle className="w-4 h-4 text-[#D14343] shrink-0" />
-                  <p className="text-sm text-[#133C2A] sm:truncate">
-                    У части абонементов заканчиваются занятия. Проверьте блок оплаты на главной.
-                  </p>
-                </div>
-                <Button
-                  size="sm"
-                  onClick={() => navigate('payments')}
-                  className="rounded-lg bg-gradient-to-r from-[#133C2A] to-[#D4AF37] hover:opacity-90 shrink-0"
-                >
-                  К оплате
-                </Button>
-              </div>
-            )}
-          </div>
+      <main id="parent-subscription" className="pc-main" tabIndex={-1} aria-busy={loading}>
+        <div className="pc-title-row">
+          <div><h1>Мой абонемент</h1><p>Занятия и оплата — всё в одном месте.</p></div>
+          <button className="pc-refresh" onClick={() => void onRefresh()} disabled={loading} aria-label="Обновить абонемент и оплату">
+            <RefreshCw size={18} aria-hidden="true" className={loading ? 'pc-refreshing' : ''} />
+          </button>
         </div>
 
-        <div
-          className={
-            currentPage === 'communication'
-              ? 'flex h-[calc(100dvh-4.75rem-env(safe-area-inset-bottom))] flex-col overflow-hidden px-2 pt-2 md:mx-auto md:h-auto md:max-w-6xl md:overflow-visible md:px-7 md:py-5'
-              : 'max-w-6xl mx-auto px-3 md:px-7 py-4 md:py-5 space-y-4'
-          }
-        >
-          <ErrorBoundary key={currentPage}>
-            {renderPage()}
-          </ErrorBoundary>
-        </div>
+        {error && <div className="pc-alert" role="alert">
+          <p>{error}</p>{data && <p>Показаны последние загруженные данные. Оплата временно недоступна.</p>}
+          <button className="pc-text-button" disabled={loading} onClick={() => void onRefresh()}>Повторить загрузку</button>
+          {error.includes('Сессия истекла') && <a className="pc-text-button" href="/login">Войти снова</a>}
+        </div>}
+
+        {!data && !error && <div className="pc-loading" role="status">Загружаем ваш абонемент…</div>}
+
+        {data && <>
+          {children.length > 1 && <div className="pc-child-picker">
+            <label htmlFor="pc-child">Абонемент ребёнка</label>
+            <select id="pc-child" value={child?.id || ''} onChange={(event) => setSelectedChildId(event.target.value)}>
+              {children.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+            </select>
+          </div>}
+
+          <section className="pc-pass" aria-labelledby="pc-plan-title">
+            <div className="pc-pass-details">
+              <div className="pc-pass-top">
+                <p className="pc-child-name">{child?.name || 'Ваш абонемент'}</p>
+                {subscription && <span className={`pc-status pc-status-${subscription.status}`}>
+                  {subscription.status === 'active' && <Check size={13} aria-hidden="true" />}{statusLabels[subscription.status]}
+                </span>}
+              </div>
+              <h2 id="pc-plan-title">{subscription?.title || 'Абонемент пока не назначен'}</h2>
+              <p className="pc-period">{subscription
+                ? (expiry ? `${subscription.status === 'expired' ? 'Завершился' : 'Действует до'} ${expiry}` : 'Срок уточняется в студии')
+                : 'Данные появятся после оформления абонемента в студии.'}</p>
+              {start && <p className="pc-start">Начало занятий — {start}</p>}
+            </div>
+            <div className="pc-balance" aria-label={subscription?.unlimited ? 'Абонемент без ограничения количества занятий' : 'Остаток занятий'}>
+              <span className={subscription?.unlimited ? 'pc-unlimited' : 'pc-count'}>
+                {subscription ? (subscription.unlimited ? 'Безлимит' : subscription.remainingLessons ?? '—') : '—'}
+              </span>
+              <p>{subscription ? (subscription.unlimited ? 'занятия по вашему тарифу' : `занятий осталось${subscription.totalLessons != null ? ` из ${subscription.totalLessons}` : ''}`) : 'остаток занятий пока недоступен'}</p>
+            </div>
+          </section>
+
+          <section className="pc-billing" aria-labelledby="pc-payment-title">
+            <div className="pc-billing-title"><h2 id="pc-payment-title">Оплата</h2><CreditCard size={22} aria-hidden="true" /></div>
+            {notice && <div className={`pc-payment-notice ${notice === 'paid' ? 'pc-paid' : ''}`} role="status" aria-live="polite">
+              {notice === 'checking' && 'Проверяем подтверждение оплаты…'}
+              {notice === 'pending' && 'Ожидаем подтверждение платежа. Повторно оплачивать не нужно.'}
+              {notice === 'paid' && 'Оплата подтверждена. Данные абонемента обновляются.'}
+              {notice === 'failed' && 'Платёж не завершён. Вы можете повторить оплату.'}
+              {notice === 'error' && 'Пока не удалось проверить платёж. Не оплачивайте повторно — проверьте статус позже.'}
+              {['pending', 'error'].includes(notice) && <button className="pc-text-button" onClick={() => setPaymentCheck((value) => value + 1)}>Проверить оплату</button>}
+            </div>}
+            {invoices.length > 0 ? <>
+              <div className="pc-total"><span>К оплате</span><strong>{money(totalDue)}</strong></div>
+              <div className="pc-invoices">
+                {invoices.map((invoice) => <div key={invoice.id} className="pc-invoice">
+                  <div><h3>{invoice.title}</h3><p>{invoice.number ? `Счёт № ${invoice.number}` : 'Оплата абонемента'}{invoice.dueAt ? ` · до ${formatDate(invoice.dueAt)}` : ''}</p></div>
+                  {invoices.length > 1 && <strong>{money(invoice.amount)}</strong>}
+                  {invoice.canPay ? <button className="pc-pay" disabled={!!payingId || !!error || ['checking', 'pending', 'error'].includes(notice || '')}
+                    onClick={() => void pay(invoice.id)}>
+                    {payingId === invoice.id ? 'Открываем оплату…' : `Оплатить ${money(invoice.amount)}`}<ArrowUpRight size={19} aria-hidden="true" />
+                  </button> : <p className="pc-muted">Для оплаты этого счёта обратитесь в студию.</p>}
+                </div>)}
+              </div>
+              <p className="pc-payment-help">После подтверждения платежа данные абонемента обновятся.</p>
+            </> : <div className="pc-no-invoice"><Check size={22} aria-hidden="true" /><div><h3>Сейчас счетов к оплате нет</h3><p>Новый счёт появится здесь, когда студия его выставит.</p></div></div>}
+            {payError && <p className="pc-pay-error" role="alert">{payError}</p>}
+          </section>
+        </>}
       </main>
-
-      <MobileNav
-        currentPage={currentPage}
-        onNavigate={navigate}
-        role="parent"
-        badges={{
-          communication: hasUnreadChats,
-          notifications: quickStats.unreadNotifications > 0,
-        }}
-      />
+      <footer className="pc-footer">Студия современной хореографии «Манера»</footer>
     </div>
   );
 }
